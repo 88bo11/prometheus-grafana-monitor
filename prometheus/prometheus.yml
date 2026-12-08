@@ -1,0 +1,25 @@
+global:
+  scrape_interval: 15s # 每15秒拉取一次数据
+  evaluation_interval: 15s # 每15秒评估一次告警规则
+
+# 配置 Alertmanager 地址
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+# 引入告警规则文件
+rule_files:
+  - "alert_rules.yml"
+
+# 配置拉取目标（Pull Model 的核心）
+scrape_configs:
+  # 监控 Prometheus 自身
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # 监控主机 CPU、内存、网络等指标
+  - job_name: 'node'
+    static_configs:
+      - targets: ['node-exporter:9100']
