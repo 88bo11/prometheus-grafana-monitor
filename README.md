@@ -1,9 +1,9 @@
 
 # Prometheus Stack
 
-基于 Docker Compose 一键部署的轻量级服务器监控告警栈：**Prometheus + Grafana + Alertmanager + Node Exporter**。
+基于 Docker Compose 一键部署的轻量级服务器监控告警栈：**Prometheus + Grafana + Alertmanager + Node Exporter + 自定义 Go Exporter**。
 
-适合个人 Linux 主机的资源监控、学习可观测性体系，以及作为运维/后端项目的实战练手仓库。
+适合个人 Linux 主机的资源监控、学习可观测性体系，以及作为运维/后端项目的实战练手仓库。除了集成社区标准组件，本项目还**独立开发了一个基于 Go 标准库的自定义 Exporter**，用于采集并暴露磁盘使用率等业务级运维指标。
 
 ## 架构概览
 
@@ -19,9 +19,16 @@
 |  可视化看板    |查询 |  指标存储+告警规则 | 推送 |  告警去重/路由   |
 |  (host:3000)  |     |   (host:9090)    |      |   (host:9093)   |
 +---------------+     +------------------+      +-----------------+
+                             ^
+                             | pull (每15s)
+                    +--------+---------+
+                    |   Ops Exporter   |  <- 自定义 Go Exporter，采集磁盘使用率
+                    |  (host:9105)     |
+                    +------------------+
 ```
 
 - **Node Exporter**：暴露主机硬件与系统指标（`/metrics`）
+- **Ops Exporter**：本项目自研的 Go Exporter，暴露自定义业务/运维指标（如根分区使用率）
 - **Prometheus**：定时拉取指标、存储时序数据、按规则判定告警
 - **Grafana**：可视化看板，通过 PromQL 查询 Prometheus
 - **Alertmanager**：接收 Prometheus 推送的告警，负责分组、抑制、静默与通知
@@ -30,12 +37,16 @@
 
 ```
 prometheus-stack/
-├── docker-compose.yml          # 服务编排：定义 4 个容器及端口/数据卷/网络
+├── docker-compose.yml          # 服务编排：定义 5 个容器及端口/数据卷/网络
 ├── prometheus/
 │   ├── prometheus.yml          # Prometheus 主配置：抓取目标、规则文件路径
 │   └── alert_rules.yml         # 告警规则：CPU 高、内存高、节点宕机等
 ├── alertmanager/
 │   └── alertmanager.yml        # 告警路由：去重、分组、通知渠道
+├── exporter/                   # 自定义 Go Exporter 源码
+│   ├── Dockerfile              # 多阶段构建镜像（Go 编译 -> 精简运行镜像）
+│   ├── go.mod                  # Go 模块依赖（仅用标准库）
+│   └── main.go                 # Exporter 核心逻辑：暴露 disk_usage_percent
 └── README.md
 ```
 
@@ -77,12 +88,16 @@ groups   # 输出中包含 docker 即生效
 
 ### 2. 启动
 
+由于本项目包含需要本地编译的自定义 Go Exporter（`build: ./exporter`），首次或修改代码后启动需带 `--build`：
+
 ```bash
 git clone <你的仓库地址>
 cd prometheus-stack
-docker compose up -d
-docker compose ps        # 4 个容器均为 Up 即成功
+docker compose up -d --build
+docker compose ps        # 5 个容器均为 Up 即成功
 ```
+
+> 仅修改挂载的配置文件（如 `prometheus.yml`）时，无需 `--build`，直接 `docker compose restart <服务名>` 即可生效；只有改了 `exporter/` 下的 Go 代码或 `Dockerfile`，才必须 `--build` 重新打镜像。
 
 ### 3. 访问服务
 
@@ -91,7 +106,8 @@ docker compose ps        # 4 个容器均为 Up 即成功
 | Prometheus | http://localhost:9090 | Status -> Targets 确认全部 UP |
 | Grafana | http://localhost:3000 | 初始账号 admin / admin |
 | Alertmanager | http://localhost:9093 | 查看当前告警与静默规则 |
-| Node Exporter | http://localhost:9100/metrics | 原始指标文本 |
+| Node Exporter | http://localhost:9100/metrics | 原始主机指标文本 |
+| **Ops Exporter** | **http://localhost:9105/metrics** | **自定义 Go Exporter 指标** |
 
 ### 4. 导入 Grafana 看板
 
@@ -102,6 +118,31 @@ docker compose ps        # 4 个容器均为 Up 即成功
 
 稍等片刻即可看到 CPU / 内存 / 磁盘 / 网络的实时曲线。
 
+## 自定义 Go Exporter 说明
+
+`exporter/main.go` 使用纯 Go 标准库（`net/http` + `syscall`）实现，不依赖任何第三方监控框架，对外暴露 `disk_usage_percent`（根分区使用率百分比）指标。
+
+核心逻辑分三步：
+
+1. **系统调用**：通过 `syscall.Statfs("/")` 获取根分区的文件系统统计信息。
+2. **指标计算**：由 `Blocks`(总块数)、`Bfree`(空闲块数)、`Bavail`(可用块数) 计算使用率。
+3. **Prometheus 格式暴露**：在 `/metrics` 路由按文本协议（`text/plain; version=0.0.4`）输出指标。
+
+```go
+func diskUsage() float64 {
+    var st syscall.Statfs_t
+    if err := syscall.Statfs("/", &st); err != nil {
+        log.Println("statfs:", err)
+        return 0
+    }
+    used := st.Blocks - st.Bfree
+    total := used + st.Bavail
+    return float64(used) / float64(total) * 100
+}
+```
+
+对应的 `exporter/Dockerfile` 采用多阶段构建（builder 阶段编译、运行阶段仅拷贝二进制），保证最终镜像精简。
+
 ## 核心配置说明
 
 ### 抓取配置（prometheus/prometheus.yml）
@@ -111,6 +152,10 @@ scrape_configs:
   - job_name: "node"
     static_configs:
       - targets: ["node-exporter:9100"]   # 容器内网络直接用服务名
+
+  - job_name: "ops-exporter"              # 自研 Go Exporter
+    static_configs:
+      - targets: ["ops-exporter:9105"]
 ```
 
 ### 告警规则（prometheus/alert_rules.yml）
@@ -178,7 +223,27 @@ groups   # 确认输出包含 docker
 
 Docker Compose V2 已不需要文件顶部的 `version: '3.8'` 声明，删除该行即可消除警告。
 
-### Q4: 想停止 / 彻底清理
+### Q4: node-exporter 启动即 panic `failed to open /proc/self`
+
+Node Exporter 需要采集**宿主机**指标，启动参数会把 procfs/sysfs 路径指向挂载点。若容器没把宿主机的 `/proc`、`/sys` 挂进去，就会 panic。修复方式是在 `docker-compose.yml` 中：
+
+```yaml
+node-exporter:
+  pid: host                       # 共享宿主机 PID namespace
+  volumes:
+    - /proc:/host/proc:ro
+    - /sys:/host/sys:ro
+    - /:/rootfs:ro
+  command:
+    - '--path.procfs=/host/proc'
+    - '--path.sysfs=/host/sys'
+    - '--path.rootfs=/rootfs'
+    - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+```
+
+> `command` 里的 `$$` 是 Compose 的转义写法（单个 `$` 会被当作变量），不要写成单个 `$`。在 WSL2 / Docker Desktop 下采到的是其 VM 的指标而非真实硬件，本地学习演示不影响使用。
+
+### Q5: 想停止 / 彻底清理
 
 ```bash
 docker compose down            # 停止并删除容器（保留数据卷）
@@ -188,7 +253,13 @@ docker compose logs -f prometheus   # 跟踪查看某服务日志
 
 ## 后续路线图
 
+- [ ] 将 `disk_usage_percent` 接入 Alertmanager，配置磁盘使用率 > 85% 的告警规则
 - [ ] Alertmanager 接入钉钉 / 邮件 / Webhook 通知
 - [ ] 用 cAdvisor 补充容器级监控
-- [ ] Prometheus 数据持久化与保留策略调优
+- [ ] Prometheus 数据持久化 Volume 与保留策略调优
+- [ ] 自定义 Exporter 引入 `prometheus/client_golang`，支持 Counter/Histogram 等更复杂指标
 - [ ] 增加 Blackbox Exporter 做 HTTP 拨测告警
+
+---
+
+内容由 AI 生成

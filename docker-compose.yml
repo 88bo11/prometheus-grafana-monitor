@@ -41,8 +41,8 @@ services:
   node-exporter:
     image: prom/node-exporter:latest
     container_name: node-exporter
-    ports:
-      - "9100:9100"
+    pid: host          # 用宿主机的 PID namespace
+    restart: unless-stopped
     volumes:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
@@ -50,7 +50,17 @@ services:
     command:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
-      - '--collector.filesystem.ignored-mount-points=^/(sys|proc|dev|host|etc)($$|/)'
+      - '--path.rootfs=/rootfs'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    ports:
+      - "9100:9100"
+
+ # 5. Ops Exporter 运维指标采集器Go
+  ops-exporter:
+    build: ./exporter
+    container_name: ops-exporter
+    ports:
+      - "9105:9105"
     restart: unless-stopped
 
 volumes:

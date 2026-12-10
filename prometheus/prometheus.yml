@@ -23,3 +23,8 @@ scrape_configs:
   - job_name: 'node'
     static_configs:
       - targets: ['node-exporter:9100']
+
+  # Go自研监控运维指标
+  - job_name: "myexporter"
+    static_configs:
+      - targets: ["ops-exporter:9105"]
