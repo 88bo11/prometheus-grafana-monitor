@@ -9,6 +9,7 @@ services:
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
       - ./prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml
+      - ./targets:/etc/prometheus/targets:ro
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.retention.time=15d' # 数据保留15天
@@ -38,30 +39,44 @@ services:
     restart: unless-stopped
 
   # 4. Node Exporter 主机指标采集器
+  # pid: host 下容器自己的 /proc 就是宿主机 procfs，无需再挂载（挂载反而导致 readlink /self panic）
   node-exporter:
     image: prom/node-exporter:latest
     container_name: node-exporter
-    pid: host          # 用宿主机的 PID namespace
+    pid: host
     restart: unless-stopped
     volumes:
-      - /proc:/host/proc:ro
-      - /sys:/host/sys:ro
       - /:/rootfs:ro
     command:
-      - '--path.procfs=/host/proc'
-      - '--path.sysfs=/host/sys'
       - '--path.rootfs=/rootfs'
       - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
     ports:
       - "9100:9100"
 
- # 5. Ops Exporter 运维指标采集器Go
+  # 模拟节点：两个独立 node-exporter，供 file_sd 演示
+  node-a:
+    image: prom/node-exporter:latest
+    container_name: node-a
+    ports: ["9101:9100"]
+    restart: unless-stopped
+  node-b:
+    image: prom/node-exporter:latest
+    container_name: node-b
+    ports: ["9102:9100"]
+    restart: unless-stopped
+
+  # 5. 自定义 Go Exporter（巡检类指标）
   ops-exporter:
-    build: ./exporter
+    build: ./exporter        # 本地编译镜像；改 Go 代码后必须 --build
     container_name: ops-exporter
+    pid: host                # 共享宿主机 PID namespace
+    restart: unless-stopped
+    volumes:
+      - /proc:/host/proc:ro        # 宿主机 /proc：进程列表 + tcp/tcp6 监听表
+      - /run:/host/run:ro          # 宿主机 /run：systemd-timesyncd 同步标记文件
+      - /:/host/rootfs:ro          # 宿主机根分区：磁盘使用率
     ports:
       - "9105:9105"
-    restart: unless-stopped
 
 volumes:
   grafana_data:

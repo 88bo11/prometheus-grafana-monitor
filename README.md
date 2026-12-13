@@ -1,9 +1,8 @@
-
 # Prometheus Stack
 
 基于 Docker Compose 一键部署的轻量级服务器监控告警栈：**Prometheus + Grafana + Alertmanager + Node Exporter + 自定义 Go Exporter**。
 
-适合个人 Linux 主机的资源监控、学习可观测性体系，以及作为运维/后端项目的实战练手仓库。除了集成社区标准组件，本项目还**独立开发了一个基于 Go 标准库的自定义 Exporter**，用于采集并暴露磁盘使用率等业务级运维指标。
+适合个人 Linux 主机的资源监控、学习可观测性体系，以及作为运维/后端项目的实战练手仓库。除了集成社区标准组件，本项目还独立开发了一个基于 Go 标准库的自定义 Exporter，负责进程存活、端口监听、时间同步、磁盘使用率等巡检类指标。
 
 ## 架构概览
 
@@ -17,18 +16,19 @@
 +---------------+     +------------------+      +-----------------+
 |    Grafana    |<----|    Prometheus    |----->|  Alertmanager   |
 |  可视化看板    |查询 |  指标存储+告警规则 | 推送 |  告警去重/路由   |
-|  (host:3000)  |     |   (host:9090)    |      |   (host:9093)   |
+|  (host:3000)  |     |   (host:9090)    |      |  (host:9093)    |
 +---------------+     +------------------+      +-----------------+
-                             ^
-                             | pull (每15s)
-                    +--------+---------+
-                    |   Ops Exporter   |  <- 自定义 Go Exporter，采集磁盘使用率
-                    |  (host:9105)     |
-                    +------------------+
+       ^                    ^        ^
+       | pull               | pull   | pull (每15s)
+       |             +------+------+  +-------------------+
+       |             | Ops Exporter|  | node-a / node-b   |
+       |             | (host:9105) |  | 模拟节点(9101/9102)|
+       |             +-------------+  +-------------------+
 ```
 
-- **Node Exporter**：暴露主机硬件与系统指标（`/metrics`）
-- **Ops Exporter**：本项目自研的 Go Exporter，暴露自定义业务/运维指标（如根分区使用率）
+- **Node Exporter**：暴露主机硬件与系统指标（`/metrics`），`pid: host` 直接共享宿主机 PID namespace
+- **node-a / node-b**：两个独立的 Node Exporter，用于演示 file_sd 多目标抓取
+- **Ops Exporter**：自研 Go Exporter，暴露巡检类指标（磁盘使用率、nginx 进程、80 端口、NTP 同步）
 - **Prometheus**：定时拉取指标、存储时序数据、按规则判定告警
 - **Grafana**：可视化看板，通过 PromQL 查询 Prometheus
 - **Alertmanager**：接收 Prometheus 推送的告警，负责分组、抑制、静默与通知
@@ -36,17 +36,21 @@
 ## 目录结构
 
 ```
-prometheus-stack/
-├── docker-compose.yml          # 服务编排：定义 5 个容器及端口/数据卷/网络
+prometheus-grafana-monitor/
+├── docker-compose.yml          # 服务编排：7 个容器及端口/数据卷/网络
 ├── prometheus/
 │   ├── prometheus.yml          # Prometheus 主配置：抓取目标、规则文件路径
-│   └── alert_rules.yml         # 告警规则：CPU 高、内存高、节点宕机等
+│   └── alert_rules.yml         # 告警规则：宕机/CPU 高/nginx/端口/时间/磁盘
 ├── alertmanager/
 │   └── alertmanager.yml        # 告警路由：去重、分组、通知渠道
+├── targets/
+│   └── nodes.json              # file_sd 动态抓取目标列表
 ├── exporter/                   # 自定义 Go Exporter 源码
 │   ├── Dockerfile              # 多阶段构建镜像（Go 编译 -> 精简运行镜像）
 │   ├── go.mod                  # Go 模块依赖（仅用标准库）
-│   └── main.go                 # Exporter 核心逻辑：暴露 disk_usage_percent
+│   ├── main.go                 # HTTP 服务与指标输出框架
+│   └── metrics.go              # 采集逻辑：磁盘/进程/端口/时间同步
+├── .github/workflows/ci.yml    # CI：go build + go vet
 └── README.md
 ```
 
@@ -62,21 +66,13 @@ sudo systemctl start docker && sudo systemctl enable docker
 docker compose version   # 验证安装
 ```
 
-配置国内镜像加速器（否则拉取镜像可能超时）：
+国内拉取镜像建议配置加速器（`/etc/docker/daemon.json`），源时效性强，失效就换：
 
-```bash
-sudo tee /etc/docker/daemon.json << 'JSON'
+```json
 {
-  "registry-mirrors": [
-    "https://docker.1ms.run",
-    "https://docker.xuanyuan.me"
-  ]
+  "registry-mirrors": ["https://docker.1ms.run", "https://dockerproxy.net"]
 }
-JSON
-sudo systemctl restart docker
 ```
-
-> 镜像加速源为第三方公益服务，时效性强。如全部失效，可在 Docker 的代理设置中配置本地代理，或自行寻找可用源替换。
 
 免 sudo 使用 Docker（可选但推荐）：
 
@@ -88,16 +84,18 @@ groups   # 输出中包含 docker 即生效
 
 ### 2. 启动
 
-由于本项目包含需要本地编译的自定义 Go Exporter（`build: ./exporter`），首次或修改代码后启动需带 `--build`：
+项目包含需要本地编译的自定义 Go Exporter（`build: ./exporter`），首次或修改 Go 代码后启动需带 `--build`：
 
 ```bash
-git clone <你的仓库地址>
-cd prometheus-stack
-docker compose up -d --build
-docker compose ps        # 5 个容器均为 Up 即成功
+git clone git@github.com:88bo11/prometheus-grafana-monitor.git
+cd prometheus-grafana-monitor
+docker compose config --quiet       # 语法校验，无声即 OK
+docker compose build --no-cache ops-exporter
+docker compose up -d --force-recreate
+docker compose ps                   # 7 个容器均为 Up 即成功
 ```
 
-> 仅修改挂载的配置文件（如 `prometheus.yml`）时，无需 `--build`，直接 `docker compose restart <服务名>` 即可生效；只有改了 `exporter/` 下的 Go 代码或 `Dockerfile`，才必须 `--build` 重新打镜像。
+> 只修改挂载的配置文件（如 `prometheus.yml`）时无需 `--build`，`docker compose restart <服务名>` 即可生效；改了 `exporter/` 下的 Go 代码或 `Dockerfile` 才必须重新 build 镜像。
 
 ### 3. 访问服务
 
@@ -107,41 +105,39 @@ docker compose ps        # 5 个容器均为 Up 即成功
 | Grafana | http://localhost:3000 | 初始账号 admin / admin |
 | Alertmanager | http://localhost:9093 | 查看当前告警与静默规则 |
 | Node Exporter | http://localhost:9100/metrics | 原始主机指标文本 |
-| **Ops Exporter** | **http://localhost:9105/metrics** | **自定义 Go Exporter 指标** |
+| Ops Exporter | http://localhost:9105/metrics | 自定义巡检指标文本 |
 
 ### 4. 导入 Grafana 看板
 
 1. 登录 Grafana -> **Connections -> Data sources -> Add data source -> Prometheus**
-2. URL 填 `http://prometheus:9090`，点击 **Save & test**
-3. **Dashboards -> New -> Import**，输入看板 ID **1860**（Node Exporter Full）
-4. 选择刚才的 Prometheus 数据源，Import
+2. URL 填 `http://prometheus:9090`（容器网络用服务名），点击 **Save & test**
+3. **Dashboards -> New -> Import**，输入看板 ID **1860**（Node Exporter Full），选择刚建的数据源
+4. 巡检指标建议：磁盘使用率用 Gauge（70 黄 / 85 红阈值），三个存活类用 Stat（0 红 / 1 绿），Legend 填 `{{instance}}`
 
-稍等片刻即可看到 CPU / 内存 / 磁盘 / 网络的实时曲线。
+## Ops Exporter 指标说明
 
-## 自定义 Go Exporter 说明
+`exporter/` 使用纯 Go 标准库（`net/http` + `syscall` + UDP）实现，不依赖任何第三方监控库，暴露 4 个 gauge：
 
-`exporter/main.go` 使用纯 Go 标准库（`net/http` + `syscall`）实现，不依赖任何第三方监控框架，对外暴露 `disk_usage_percent`（根分区使用率百分比）指标。
+| 指标 | 含义 | 实现方式 |
+|------|------|----------|
+| `disk_usage_percent` | 宿主机根分区使用率 | `Statfs("/host/rootfs")`，容器内 `Statfs("/")` 只能看到自己的 overlay |
+| `nginx_process_up` | nginx 进程存活 | 扫描 `/host/proc/*/comm` |
+| `port_80_up` | 80 端口是否 LISTEN | 解析 `/host/proc/1/net/tcp{,6}`，st=`0A` 即监听 |
+| `time_sync_ok` | NTP 时间同步（偏差<5s） | 主动发 SNTP 探测包到 NTP 服务器并比对本机时钟 |
 
-核心逻辑分三步：
+容器里要"看到"宿主机，`docker-compose.yml` 给 ops-exporter 配了：
 
-1. **系统调用**：通过 `syscall.Statfs("/")` 获取根分区的文件系统统计信息。
-2. **指标计算**：由 `Blocks`(总块数)、`Bfree`(空闲块数)、`Bavail`(可用块数) 计算使用率。
-3. **Prometheus 格式暴露**：在 `/metrics` 路由按文本协议（`text/plain; version=0.0.4`）输出指标。
-
-```go
-func diskUsage() float64 {
-    var st syscall.Statfs_t
-    if err := syscall.Statfs("/", &st); err != nil {
-        log.Println("statfs:", err)
-        return 0
-    }
-    used := st.Blocks - st.Bfree
-    total := used + st.Bavail
-    return float64(used) / float64(total) * 100
-}
+```yaml
+pid: host                   # 共享宿主机 PID namespace
+volumes:
+  - /proc:/host/proc:ro     # 进程列表
+  - /:/host/rootfs:ro       # 磁盘统计
 ```
 
-对应的 `exporter/Dockerfile` 采用多阶段构建（builder 阶段编译、运行阶段仅拷贝二进制），保证最终镜像精简。
+两个踩过的坑，记录在此：
+
+1. **`/proc/net/tcp` 按"读取者的 netns"动态生成**。容器直读挂载的 `/host/proc/net/tcp` 只能看到自己 netns 的连接表，宿主机端口看不见；改读 `/host/proc/1/net/tcp`（1 号进程在宿主机 netns）才能拿到真实监听表。Node Exporter 启动即 panic 的 `readlink /host/proc/self: no such file or directory` 也是同类问题：`pid: host` 下容器自己的 `/proc` 就是宿主机 procfs，不必再 bind mount 一份。
+2. **WSL2 里 systemd-timesyncd 永远不启动**。`systemd-detect-virt` 把 WSL 归为容器，`ConditionVirtualization=!container` 永不满足，不会留下 `/run/systemd/timesync/synchronized` 标记文件。所以时间同步检测做成主动 SNTP 探测，环境无关，哪里都能跑。
 
 ## 核心配置说明
 
@@ -149,40 +145,63 @@ func diskUsage() float64 {
 
 ```yaml
 scrape_configs:
-  - job_name: "node"
+  - job_name: "prometheus"
     static_configs:
-      - targets: ["node-exporter:9100"]   # 容器内网络直接用服务名
+      - targets: ["localhost:9090"]        # 自监控
+  - job_name: "nodes"
+    file_sd_configs:                       # 目标列表外置到 targets/nodes.json
+      - files: ["/etc/prometheus/targets/*.json"]
+        refresh_interval: 30s              # 目标变更 30s 内自动感知
+```
 
-  - job_name: "ops-exporter"              # 自研 Go Exporter
-    static_configs:
-      - targets: ["ops-exporter:9105"]
+`targets/nodes.json` 示例（容器网络内直接用服务名）：
+
+```json
+[
+  { "targets": ["node-a:9100", "node-b:9100"], "labels": { "env": "sim" } },
+  { "targets": ["node-exporter:9100"], "labels": { "env": "wsl" } },
+  { "targets": ["ops-exporter:9105"], "labels": { "env": "wsl" } }
+]
 ```
 
 ### 告警规则（prometheus/alert_rules.yml）
 
 ```yaml
-groups:
-  - name: host-alerts
-    rules:
-      - alert: HostHighCpuLoad
-        expr: 100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 80
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "CPU 使用率持续超过 80%"
+- alert: InstanceDown        # 实例宕机
+  expr: up == 0
+  for: 1m
+- alert: HighCpuUsage        # CPU 超 80%
+  expr: 100 - (avg by(instance) (irate(node_cpu_seconds_total{mode="idle"}[2m])) * 100) > 80
+  for: 2m
+- alert: NginxDown           # nginx 进程消失
+  expr: nginx_process_up == 0
+  for: 1m
+- alert: Port80Down          # 80 端口未监听
+  expr: port_80_up == 0
+  for: 1m
+- alert: TimeSyncLost        # NTP 同步失败
+  expr: time_sync_ok == 0
+  for: 10m
+- alert: DiskUsageHigh       # 磁盘超 85%
+  expr: disk_usage_percent > 85
+  for: 5m
 ```
 
-`for: 5m` 表示指标持续超标 5 分钟才真正触发告警，避免瞬时毛刺误报。
+`for` 表示指标持续满足条件才真正触发，避免瞬时毛刺误报。
 
 ### 告警路由（alertmanager/alertmanager.yml）
 
 ```yaml
 route:
-  receiver: default
   group_by: ["alertname"]     # 同名告警合并成一条通知
   group_wait: 30s             # 等 30s 再发，攒齐同类告警
-  repeat_interval: 4h         # 未解决的告警每 4 小时重复提醒
+  group_interval: 5m          # 同组告警发送间隔
+  repeat_interval: 4h         # 未恢复每 4 小时重复提醒
+receivers:
+  - name: 'webhook'           # 接钉钉/飞书/企业微信机器人，或 webhook.site 临时地址先测通
+    webhook_configs:
+      - url: 'https://your-webhook-url-here'
+        send_resolved: true   # 恢复时也发通知
 ```
 
 ## YAML 语法速查
@@ -217,7 +236,7 @@ groups   # 确认输出包含 docker
 
 ### Q2: `dial tcp: lookup xxx: no such host` / 镜像拉取失败
 
-配置的镜像加速源已失效。测试可用源并替换 `/etc/docker/daemon.json` 中的 `registry-mirrors`，然后 `sudo systemctl restart docker`。
+镜像加速器失效。先用 `curl -sS -m 5 -o /dev/null -w '%{http_code}\n' https://<源域名>/v2/` 探测（200/401/403 都算活着），替换 `/etc/docker/daemon.json` 的 `registry-mirrors` 后重启 Docker。Docker Desktop 在 Settings -> Docker Engine 里改。
 
 ### Q3: `the attribute version is obsolete`
 
@@ -225,25 +244,32 @@ Docker Compose V2 已不需要文件顶部的 `version: '3.8'` 声明，删除�
 
 ### Q4: node-exporter 启动即 panic `failed to open /proc/self`
 
-Node Exporter 需要采集**宿主机**指标，启动参数会把 procfs/sysfs 路径指向挂载点。若容器没把宿主机的 `/proc`、`/sys` 挂进去，就会 panic。修复方式是在 `docker-compose.yml` 中：
+`pid: host` 下容器自己的 `/proc` 就是宿主机 procfs，不需要也不应该再挂载一份 `/proc`（bind mount 的 procfs 会导致 `readlink /host/proc/self` 报 no such file）。正确写法：
 
 ```yaml
 node-exporter:
-  pid: host                       # 共享宿主机 PID namespace
+  pid: host
   volumes:
-    - /proc:/host/proc:ro
-    - /sys:/host/sys:ro
     - /:/rootfs:ro
   command:
-    - '--path.procfs=/host/proc'
-    - '--path.sysfs=/host/sys'
     - '--path.rootfs=/rootfs'
     - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
 ```
 
-> `command` 里的 `$$` 是 Compose 的转义写法（单个 `$` 会被当作变量），不要写成单个 `$`。在 WSL2 / Docker Desktop 下采到的是其 VM 的指标而非真实硬件，本地学习演示不影响使用。
+> `command` 里的 `$$` 是 Compose 的转义写法（单个 `$` 会被当作变量），不要写成单个 `$`。在 WSL2 / Docker Desktop 下采到的部分指标来自其 VM，本地学习演示不影响使用。
 
-### Q5: 想停止 / 彻底清理
+### Q5: 容器内修改了 Go 代码但指标没变
+
+改 `exporter/` 下源码后必须重建镜像，且注意 Compose 构建缓存：
+
+```bash
+docker compose build --no-cache ops-exporter
+docker compose up -d --force-recreate ops-exporter
+```
+
+另外检查 `COPY . .` 是否把旧二进制也拷了进去（本仓库已用 `.gitignore` 排除编译产物）。
+
+### Q6: 想停止 / 彻底清理
 
 ```bash
 docker compose down            # 停止并删除容器（保留数据卷）
@@ -253,13 +279,9 @@ docker compose logs -f prometheus   # 跟踪查看某服务日志
 
 ## 后续路线图
 
-- [ ] 将 `disk_usage_percent` 接入 Alertmanager，配置磁盘使用率 > 85% 的告警规则
-- [ ] Alertmanager 接入钉钉 / 邮件 / Webhook 通知
-- [ ] 用 cAdvisor 补充容器级监控
+- [ ] Alertmanager 接入钉钉 / 邮件 / Webhook 真实通知渠道
 - [ ] Prometheus 数据持久化 Volume 与保留策略调优
+- [ ] 用 cAdvisor 补充容器级监控
 - [ ] 自定义 Exporter 引入 `prometheus/client_golang`，支持 Counter/Histogram 等更复杂指标
 - [ ] 增加 Blackbox Exporter 做 HTTP 拨测告警
-
----
-
-内容由 AI 生成
+- [ ] Ops Exporter 的进程名 / 端口做成可配置参数，而不是写死 nginx 和 80

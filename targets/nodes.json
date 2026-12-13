@@ -1,0 +1,5 @@
+[
+  { "targets": ["node-a:9100", "node-b:9100"], "labels": { "env": "sim" } },
+  { "targets": ["node-exporter:9100"], "labels": { "env": "wsl" } },
+  { "targets": ["ops-exporter:9105"], "labels": { "env": "wsl" } }
+]

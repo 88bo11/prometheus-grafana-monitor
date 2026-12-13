@@ -20,3 +20,39 @@ groups:
         annotations:
           summary: "实例 {{ $labels.instance }} CPU 使用率过高"
           description: "当前 CPU 使用率超过 80%，当前值为 {{ printf \"%.2f\" $value }}%。"
+
+      # 告警规则 3：nginx 进程消失
+      - alert: NginxDown
+        expr: nginx_process_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} 的 nginx 进程不存在"
+
+      # 告警规则 4：80 端口没有监听
+      - alert: Port80Down
+        expr: port_80_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} 的 80 端口未监听"
+
+      # 告警规则 5：时间同步丢失
+      - alert: TimeSyncLost
+        expr: time_sync_ok == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} NTP 时间同步失败超过 10 分钟"
+
+      # 告警规则 6：磁盘使用率超 85%
+      - alert: DiskUsageHigh
+        expr: disk_usage_percent > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} 磁盘使用率 {{ printf \"%.1f\" $value }}%"
