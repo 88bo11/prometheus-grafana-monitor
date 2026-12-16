@@ -1,5 +1,6 @@
 [
   { "targets": ["node-a:9100", "node-b:9100"], "labels": { "env": "sim" } },
+  { "targets": ["192.168.229.11:9100", "192.168.229.12:9100", "192.168.229.13:9100"], "labels": { "env": "vm" } },
   { "targets": ["node-exporter:9100"], "labels": { "env": "wsl" } },
   { "targets": ["ops-exporter:9105"], "labels": { "env": "wsl" } }
 ]
