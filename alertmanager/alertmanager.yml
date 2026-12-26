@@ -14,6 +14,7 @@ receivers:
   - name: 'webhook'
     webhook_configs:
       # 告警推给 WSL 里跑的 healer（ops-v2/healer，监听 :9095）
-      # 容器里 host.docker.internal = 宿主机，WSL 的 localhost 端口转发能接到 healer
-      - url: 'http://host.docker.internal:9095/webhook'
+      # 容器内 host.docker.internal 指向 Docker VM，连不到 WSL，必须填 WSL 的 eth0 IP
+      # WSL 重启后 IP 可能变：hostname -I 查新地址并更新此处
+      - url: 'http://172.31.161.72:9095/webhook'
         send_resolved: true # 告警恢复时也发送通知

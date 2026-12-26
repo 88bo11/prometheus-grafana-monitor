@@ -26,6 +26,8 @@ services:
       - GF_SECURITY_ADMIN_PASSWORD=admin
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     restart: unless-stopped
 
   # 3. Alertmanager 告警中枢
@@ -52,18 +54,6 @@ services:
       - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
     ports:
       - "9100:9100"
-
-  # 模拟节点：两个独立 node-exporter，供 file_sd 演示
-  node-a:
-    image: prom/node-exporter:latest
-    container_name: node-a
-    ports: ["9101:9100"]
-    restart: unless-stopped
-  node-b:
-    image: prom/node-exporter:latest
-    container_name: node-b
-    ports: ["9102:9100"]
-    restart: unless-stopped
 
   # 5. 自定义 Go Exporter（巡检类指标）
   ops-exporter:

@@ -2,7 +2,9 @@
 
 基于 Docker Compose 一键部署的轻量级服务器监控告警栈：**Prometheus + Grafana + Alertmanager + Node Exporter + 自定义 Go Exporter**。
 
-适合个人 Linux 主机的资源监控、学习可观测性体系，以及作为运维/后端项目的实战练手仓库。除了集成社区标准组件，本项目还独立开发了一个基于 Go 标准库的自定义 Exporter，负责进程存活、端口监听、时间同步、磁盘使用率等巡检类指标。
+适合个人 Linux 主机的资源监控、学习可观测性体系，以及作为运维/后端项目的实战练手仓库。
+
+> **当前演进版本**：已移除 `node-a`/`node-b` 模拟容器，改为监控 3 台真实 CentOS 虚机（`node1/2/3:9100`）与真实 Go 业务服务 [ClipLoop](https://github.com/88bo11/ClipLoop)（`192.168.229.11:8902`），告警聚焦业务 SLO（5xx 错误率、Redis 降级率、降级兜底失效），并配合 [ops-v2](https://github.com/88bo11/ops-v2) 的 healer 做自动重启恢复。三节点主机看板通过 Grafana provisioning 自动加载（`grafana/dashboards/multi-node.json`）。除了集成社区标准组件，本项目还独立开发了一个基于 Go 标准库的自定义 Exporter，负责进程存活、端口监听、时间同步、磁盘使用率等巡检类指标。
 
 ## 架构概览
 
@@ -21,13 +23,13 @@
        ^                    ^        ^
        | pull               | pull   | pull (每15s)
        |             +------+------+  +-------------------+
-       |             | Ops Exporter|  | node-a / node-b   |
-       |             | (host:9105) |  | 模拟节点(9101/9102)|
+       |             | Ops Exporter|  | 3 台 VM 的 9100   |
+       |             | (host:9105) |  | + ClipLoop 8902    |
        |             +-------------+  +-------------------+
 ```
 
 - **Node Exporter**：暴露主机硬件与系统指标（`/metrics`），`pid: host` 直接共享宿主机 PID namespace
-- **node-a / node-b**：两个独立的 Node Exporter，用于演示 file_sd 多目标抓取
+- **三节点主机与业务目标**：通过 `targets/nodes.json`（`file_sd_configs`）动态下发，包含 node1/2/3 的 `:9100` 与 ClipLoop 的 `:8902`
 - **Ops Exporter**：自研 Go Exporter，暴露巡检类指标（磁盘使用率、nginx 进程、80 端口、NTP 同步）
 - **Prometheus**：定时拉取指标、存储时序数据、按规则判定告警
 - **Grafana**：可视化看板，通过 PromQL 查询 Prometheus
@@ -37,10 +39,10 @@
 
 ```
 prometheus-grafana-monitor/
-├── docker-compose.yml          # 服务编排：7 个容器及端口/数据卷/网络
+├── docker-compose.yml          # 服务编排：5 个监控容器及端口/数据卷/挂载
 ├── prometheus/
 │   ├── prometheus.yml          # Prometheus 主配置：抓取目标、规则文件路径
-│   └── alert_rules.yml         # 告警规则：宕机/CPU 高/nginx/端口/时间/磁盘
+│   └── alert_rules.yml         # 告警规则：实例存活、CPU 与 ClipLoop 业务 SLO
 ├── alertmanager/
 │   └── alertmanager.yml        # 告警路由：去重、分组、通知渠道
 ├── targets/
@@ -158,7 +160,7 @@ scrape_configs:
 
 ```json
 [
-  { "targets": ["node-a:9100", "node-b:9100"], "labels": { "env": "sim" } },
+  { "targets": ["192.168.229.11:8902"], "labels": { "env": "vm", "service": "cliploop" } },
   { "targets": ["node-exporter:9100"], "labels": { "env": "wsl" } },
   { "targets": ["ops-exporter:9105"], "labels": { "env": "wsl" } }
 ]

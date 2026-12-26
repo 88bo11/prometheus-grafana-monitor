@@ -21,32 +21,10 @@ groups:
           summary: "实例 {{ $labels.instance }} CPU 使用率过高"
           description: "当前 CPU 使用率超过 80%，当前值为 {{ printf \"%.2f\" $value }}%。"
 
-      # 告警规则 3：nginx 进程消失
-      - alert: NginxDown
-        expr: nginx_process_up == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "{{ $labels.instance }} 的 nginx 进程不存在"
-
-      # 告警规则 4：80 端口没有监听
-      - alert: Port80Down
-        expr: port_80_up == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "{{ $labels.instance }} 的 80 端口未监听"
-
-      # 告警规则 5：时间同步丢失
-      - alert: TimeSyncLost
-        expr: time_sync_ok == 0
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: "{{ $labels.instance }} NTP 时间同步失败超过 10 分钟"
+      # 告警规则 3/4/5（NginxDown、Port80Down、TimeSyncLost）已停用：
+      # ops-exporter:9105 采的是 WSL 宿主，宿主没装 nginx/80、NTP service 为 inactive
+      #（时间由 Windows 宿主同步），这三项恒为 0/异常产生常驻噪声；
+      # healer 也会因 instance 不在 inventory 而跳过。三台 VM 的 nginx/时间由 node_exporter 与 systemd 覆盖。
 
       # 告警规则 6：磁盘使用率超 85%
       - alert: DiskUsageHigh
@@ -56,3 +34,42 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.instance }} 磁盘使用率 {{ printf \"%.1f\" $value }}%"
+
+  # ===== ClipLoop 业务 SLO 告警（instance 必须是 inventory IP，才能被 healer 自愈）=====
+  - name: cliploop_business_alerts
+    rules:
+      # Redis 降级率 > 5%：只告警不自愈（降级是设计内兜底，重启 Redis 有雪崩风险）
+      - alert: RedisDegradeHigh
+        expr: |
+          # 必须 by(instance) 保留目标标签，否则 healer 无法映射到 inventory 主机
+          sum by(instance) (rate(cliploop_degrade_total{reason="error"}[5m]))
+          / clamp_min(sum by(instance) (rate(cliploop_http_requests_total{route=~"/api/v1/clips|/api/v1/clips/hot"}[5m])), 0.001) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis 降级率超 5%，Feed/热榜由 MySQL 兜底"
+          description: "降级比例 {{ printf \"%.2f\" $value }}（>0.05），检查 Redis"
+
+      # 用户可见可用性：5xx 错误率 > 1% → healer 带 --tags cliploop 重启业务服务
+      - alert: HighServerErrorRate
+        expr: |
+          # 必须 by(instance) 保留目标标签，否则 healer 无法映射到 inventory 主机
+          sum by(instance) (rate(cliploop_http_requests_total{status=~"5.."}[5m]))
+          / clamp_min(sum by(instance) (rate(cliploop_http_requests_total[5m])), 0.001) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cliploop 5xx 错误率超 1%"
+          description: "5xx 占比 {{ printf \"%.2f\" $value }}（>0.01）"
+
+      # 降级兜底彻底失效（hydration 查 MySQL 失败）→ healer 带 --tags cliploop
+      - alert: DegradeFallbackFailed
+        expr: increase(cliploop_degrade_total{reason="error",source="hydration"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "降级兜底失效：MySQL hydration 失败"
+          description: "Redis 给出 ID 但 MySQL 查不出内容，用户看到空页"
